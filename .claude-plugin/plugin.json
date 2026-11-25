@@ -1,0 +1,18 @@
+{
+  "name": "reuse-first",
+  "version": "1.0.0",
+  "description": "Before building something new, check whether it already exists, then reuse, adapt, compose or build.",
+  "author": {
+    "name": "AstralEX",
+    "url": "https://github.com/AstralEX1"
+  },
+  "homepage": "https://github.com/AstralEX1/reuse-first",
+  "repository": "https://github.com/AstralEX1/reuse-first",
+  "license": "MIT",
+  "keywords": [
+    "agent-skills",
+    "claude-code",
+    "search",
+    "developer-tools"
+  ]
+}

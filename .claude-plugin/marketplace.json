@@ -1,0 +1,16 @@
+{
+  "name": "astralex-reuse-first",
+  "owner": {
+    "name": "AstralEX"
+  },
+  "metadata": {
+    "description": "Before building something new, check whether it already exists, then reuse, adapt, compose or build."
+  },
+  "plugins": [
+    {
+      "name": "reuse-first",
+      "description": "Before building something new, check whether it already exists, then reuse, adapt, compose or build.",
+      "source": "./"
+    }
+  ]
+}
