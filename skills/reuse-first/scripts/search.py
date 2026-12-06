@@ -6,6 +6,8 @@ Usage:
   search.py "voice transcription" --domain automation,ai --limit 3
   search.py "markdown" --sources crates,go
   search.py --list           # show domains and sources
+  search.py --check atlassian/react-beautiful-dnd npm:@dnd-kit/core crates:fitparser pypi:holidays
+                             # health facts (stars, archived, last push, release, license) + red flags
   search.py --selftest       # run offline checks of the helpers
 
 Stdlib only. Every source is optional: a failing source prints one error line
@@ -17,7 +19,9 @@ import json
 import math
 import os
 import re
+import shutil
 import ssl
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -87,11 +91,18 @@ def item(title, url, desc="", signals=""):
 
 # ---------------- code ----------------
 
-def github(query, n):
-    url = ("https://api.github.com/search/repositories?q="
-           + q(f"{query} archived:false stars:>=20") + f"&per_page={n}")
+def gh_get(path):
+    """GitHub REST GET: token env > authenticated `gh api` (30 searches/min) > anonymous (10/min)."""
     tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    data = fetch(url, headers={"Authorization": f"Bearer {tok}"} if tok else None)
+    if not tok and shutil.which("gh"):
+        p = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=TIMEOUT)
+        if p.returncode == 0:
+            return json.loads(p.stdout)
+    return fetch("https://api.github.com/" + path, headers={"Authorization": f"Bearer {tok}"} if tok else None)
+
+
+def github(query, n):
+    data = gh_get("search/repositories?q=" + q(f"{query} archived:false stars:>=20") + f"&per_page={n}")
     out = []
     for r in data.get("items", []):
         lic = (r.get("license") or {}).get("spdx_id") or "no license"
@@ -328,25 +339,141 @@ DOMAINS = {
 }
 
 
+STOP = {"a", "an", "the", "for", "to", "of", "and", "or", "with", "in", "on", "my", "our", "that", "which",
+        "simple", "small", "tool", "app", "library", "self-hosted", "selfhosted", "open", "source", "free", "best"}
+
+
+def relaxations(query):
+    """Shorter variants of a long query: registries AND every word, so 5+ words usually match nothing."""
+    words = [w for w in query.split() if ":" not in w]
+    quals = [w for w in query.split() if ":" in w]
+    core = [w for w in words if w.lower().strip("-") not in STOP] or words
+    out = []
+    for k in (3, 2):
+        if len(core) > k:
+            out.append(" ".join(core[:k] + quals))
+    return out
+
+
 def run(query, names, limit):
     def one(name):
         try:
-            return name, SOURCES[name](query, limit), None
+            items = SOURCES[name](query, limit)
+            note = ""
+            for alt in ([] if items else relaxations(query)):
+                items = SOURCES[name](alt, limit)
+                if items:
+                    note = f' (nothing for the full query; relaxed to "{alt}")'
+                    break
+            return name, items, None, note
         except Exception as e:  # one broken source must not hide the others
-            return name, [], f"{type(e).__name__}: {e}"[:200]
+            return name, [], f"{type(e).__name__}: {e}"[:200], ""
 
     with ThreadPoolExecutor(max_workers=len(names)) as pool:
         results = list(pool.map(one, names))
     lines = [f'# Ready-made search: "{query}"']
-    for name, items, err in results:
+    for name, items, err, note in results:
         if err:
-            lines.append(f"\n## {name}: error ({err})")
+            lines.append(f"\n## {name}: error, NOT searched ({err})")
             continue
-        lines.append(f"\n## {name} ({len(items)})" if items else f"\n## {name}: nothing found")
+        lines.append(f"\n## {name} ({len(items)}){note}" if items else
+                     f"\n## {name}: nothing found (try other names before concluding nothing exists)")
         for it in items:
             desc = f" — {it['desc']}" if it["desc"] else ""
             lines.append(f"- {it['title']}{desc}  [{it['signals']}]  {it['url']}")
     return "\n".join(lines)
+
+
+# ---------------- health check of one candidate ----------------
+
+def _age_days(iso):
+    import datetime as dt
+    if not iso:
+        return None
+    t = dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    return (dt.datetime.now(dt.timezone.utc) - t).days
+
+
+def gh_repo(text):
+    """owner/repo from any GitHub URL in text (dots allowed: vercel/next.js)."""
+    m = re.search(r"github\.com[/:]([\w.-]+)/([\w.-]+)", text or "")
+    if not m:
+        return None
+    name = re.sub(r"\.git$", "", m.group(2))
+    return f"{m.group(1)}/{name}"
+
+
+def check(target):
+    """Facts for the health gate: `owner/repo`, `npm:pkg`, `pypi:pkg`, `crates:name`."""
+    kind, _, name = target.partition(":") if ":" in target else ("gh", "", target)
+    facts = {"target": target}
+    repo = None
+    if kind == "npm":
+        d = fetch(f"https://registry.npmjs.org/{q(name).replace('%40', '@')}")
+        latest = (d.get("dist-tags") or {}).get("latest")
+        facts.update(latest=latest, released=month((d.get("time") or {}).get(latest)),
+                     deprecated=bool(((d.get("versions") or {}).get(latest) or {}).get("deprecated")),
+                     license=d.get("license"))
+        try:
+            dl = fetch(f"https://api.npmjs.org/downloads/point/last-week/{name}")
+            facts["downloads/week"] = num(dl.get("downloads"))
+        except Exception:
+            pass
+        vmeta = (d.get("versions") or {}).get(latest) or {}
+        rinfo = d.get("repository") or vmeta.get("repository") or ""
+        rurl = rinfo.get("url", "") if isinstance(rinfo, dict) else str(rinfo)
+        short = re.fullmatch(r"(?:github:)?([\w.-]+/[\w.-]+)", rurl)  # npm shorthand "owner/repo"
+        repo = short.group(1) if short else gh_repo(rurl)
+    elif kind == "pypi":
+        d = fetch(f"https://pypi.org/pypi/{name}/json")
+        info = d["info"]
+        rel = d.get("urls") or []
+        facts.update(latest=info.get("version"), released=month(rel[0]["upload_time"] if rel else None),
+                     license=info.get("license_expression") or (info.get("license") or "")[:40] or None,
+                     yanked=info.get("yanked"))
+        urls = json.dumps(info.get("project_urls") or {}) + (info.get("home_page") or "")
+        m = re.search(r"github\.com/([^/\"]+/[^/\"#]+)", urls)
+        repo = m.group(1) if m else None
+    elif kind == "crates":
+        full = fetch(f"https://crates.io/api/v1/crates/{name}")
+        d = full["crate"]
+        facts["license"] = ((full.get("versions") or [{}])[0] or {}).get("license")
+        facts.update(latest=d.get("max_stable_version") or d.get("max_version"), released=month(d.get("updated_at")),
+                     downloads=num(d.get("downloads")), **{"downloads/90d": num(d.get("recent_downloads"))})
+        repo = gh_repo(d.get("repository") or "")
+    else:
+        repo = name
+    if repo:
+        r = gh_get(f"repos/{repo.removesuffix('.git')}")
+        facts.update(repo=r["full_name"], stars=r["stargazers_count"], archived=r["archived"],
+                     last_push=month(r.get("pushed_at")), days_since_push=_age_days(r.get("pushed_at")),
+                     open_issues=r.get("open_issues_count"),
+                     gh_license=(r.get("license") or {}).get("spdx_id"), fork_of=(r.get("parent") or {}).get("full_name"))
+        if not facts.get("latest"):
+            try:
+                rel = gh_get(f"repos/{r['full_name']}/releases/latest")
+                facts.update(latest=rel.get("tag_name"), released=month(rel.get("published_at")))
+            except Exception:
+                pass
+    ver = str(facts.get("latest") or "")
+    flags = []
+    if facts.get("archived"):
+        flags.append("ARCHIVED: reject; look for the maintained fork or successor")
+    if facts.get("deprecated"):
+        flags.append("DEPRECATED on the registry: reject")
+    if (facts.get("days_since_push") or 0) > 730:
+        flags.append("no push for 2+ years: treat as abandoned unless the format/API it wraps is frozen")
+    if re.search(r"-(alpha|beta|rc|next|canary|pre)|\d(a|b|rc|dev)\d*$|\.dev\d*$", ver):
+        flags.append(f"pre-release ({ver}): prefer the latest stable release")
+    elif ver.startswith("0."):
+        flags.append(f"0.x version ({ver}): normal for many mature projects; but if the same project ships a stable 1.x+ package for this job, prefer that")
+    if facts.get("gh_license") in (None, "NOASSERTION") and not facts.get("license"):
+        flags.append("license not detected: open the LICENSE file; none at all means read-only, don't copy")
+    lic = str(facts.get("gh_license") or facts.get("license") or "")
+    if re.search(r"GPL|MPL|EPL|EUPL|CDDL|OSL", lic):
+        flags.append(f"{lic}: copyleft if you import, link or copy its code (tell the user); running it as a separate program is fine")
+    facts["flags"] = flags or ["no red flags in metadata (fit is still yours to verify)"]
+    return facts
 
 
 def selftest():
@@ -358,6 +485,13 @@ def selftest():
     md = "# x\n- [Pricing](https://21st.dev/@a/components/pricing.md) — by Ann\n- [B](https://21st.dev/@b/components/b.md)\n"
     assert parse_21st(md) == [("Pricing", "https://21st.dev/@a/components/pricing.md", "Ann"),
                               ("B", "https://21st.dev/@b/components/b.md", "")]
+    assert relaxations("self-hosted bookmark manager archive full-text search") == [
+        "bookmark manager archive", "bookmark manager"]
+    assert relaxations("markdown parser language:rust") == []
+    assert relaxations("garmin fit file parser language:rust") == ["garmin fit file language:rust", "garmin fit language:rust"]
+    assert gh_repo('git+https://github.com/vercel/next.js.git') == "vercel/next.js"
+    assert gh_repo('https://github.com/socketio/socket.io') == "socketio/socket.io"
+    assert gh_repo("https://gitlab.com/x/y") is None
     assert num(1530) == "1.5k" and num(2_500_000) == "2.5M" and num(None) == "?"
     print("selftest ok")
 
@@ -370,9 +504,22 @@ def main():
     ap.add_argument("--limit", type=int, default=5)
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--check", nargs="+", metavar="TARGET",
+                    help="health facts for candidates: owner/repo, npm:pkg, pypi:pkg, crates:name")
     a = ap.parse_args()
     if a.selftest:
         return selftest()
+    if a.check:
+        for t in a.check:
+            try:
+                f = check(t)
+            except Exception as e:
+                print(f"## {t}: check failed ({type(e).__name__}: {str(e)[:150]}); open it by hand")
+                continue
+            flags = f.pop("flags")
+            print(f"## {t}\n" + " · ".join(f"{k} {v}" for k, v in f.items() if k != "target" and v not in (None, ""))
+                  + "\n" + "\n".join(f"- {x}" for x in flags))
+        return
     if a.list:
         for d, s in DOMAINS.items():
             print(f"{d}: {', '.join(s)}")

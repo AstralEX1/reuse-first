@@ -1,6 +1,6 @@
 {
   "name": "reuse-first",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Before building something new, check whether it already exists, then reuse, adapt, compose or build.",
   "author": {
     "name": "AstralEX",
